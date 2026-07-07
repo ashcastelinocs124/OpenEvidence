@@ -75,3 +75,112 @@ async def test_wait_hosts_are_independent():
     await gate.wait("a.example")
     await gate.wait("b.example")
     assert time.monotonic() - start < 1.0
+
+
+from openevidence._core import _scrape_one
+
+# Long enough that trafilatura's minimum-content heuristics keep it.
+ARTICLE_HTML = """<html><head><title>Why Rate Limits Matter</title></head>
+<body>
+<nav><a href="/">Home</a> <a href="/about">About</a> <a href="/subscribe">Subscribe</a></nav>
+<article>
+<h1>Why Rate Limits Matter</h1>
+<p>Every scraper eventually meets a server that fights back. The polite ones
+rarely do, because they follow two simple rules that keep server operators
+happy and keep the scraper itself off every blocklist on the internet.</p>
+<p>First, identify yourself with a real user agent string so an operator can
+see who you are and contact you. Second, never hammer a single host with many
+parallel requests; space them out and the server will barely notice you.</p>
+<p>These two habits cost almost nothing to implement and they are the entire
+difference between a tool that keeps working for years and a tool that gets
+banned in its first week of use.</p>
+</article>
+<footer>© 2026 Example Blog · Privacy · Terms</footer>
+</body></html>"""
+
+EMPTY_SHELL_HTML = "<html><head><title>App</title></head><body><div id=\"root\"></div></body></html>"
+
+
+def article_site_client(handler):
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+    )
+
+
+def serve(request, page_response):
+    """Route /robots.txt to 404 (allow-all); anything else gets page_response."""
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    return page_response
+
+
+async def test_scrape_one_happy_path():
+    def handler(request):
+        return serve(request, httpx.Response(200, text=ARTICLE_HTML))
+
+    async with article_site_client(handler) as client:
+        page = await _scrape_one(client, PolitenessGate(delay=0), "https://blog.example/post")
+    assert page.ok
+    assert page.status == 200
+    assert page.title == "Why Rate Limits Matter"
+    assert "rate limits" in page.markdown.lower() or "scraper" in page.markdown.lower()
+    assert "Privacy" not in page.markdown  # footer boilerplate stripped
+
+
+async def test_scrape_one_http_error():
+    def handler(request):
+        return serve(request, httpx.Response(404, text="nope"))
+
+    async with article_site_client(handler) as client:
+        page = await _scrape_one(client, PolitenessGate(delay=0), "https://blog.example/gone")
+    assert page.error == "http_404"
+    assert page.status == 404
+
+
+async def test_scrape_one_timeout():
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        raise httpx.ReadTimeout("simulated", request=request)
+
+    async with article_site_client(handler) as client:
+        page = await _scrape_one(client, PolitenessGate(delay=0), "https://slow.example/x")
+    assert page.error == "timeout"
+
+
+async def test_scrape_one_network_error():
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        raise httpx.ConnectError("refused", request=request)
+
+    async with article_site_client(handler) as client:
+        page = await _scrape_one(client, PolitenessGate(delay=0), "https://down.example/x")
+    assert page.error == "network_error"
+
+
+async def test_scrape_one_extraction_failed():
+    def handler(request):
+        return serve(request, httpx.Response(200, text=EMPTY_SHELL_HTML))
+
+    async with article_site_client(handler) as client:
+        page = await _scrape_one(client, PolitenessGate(delay=0), "https://spa.example/app")
+    assert page.error == "extraction_failed"
+    assert page.status == 200
+
+
+async def test_scrape_one_robots_disallowed_never_fetches_page():
+    requested = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text=ROBOTS_DENY_ALL)
+        return httpx.Response(200, text=ARTICLE_HTML)
+
+    async with article_site_client(handler) as client:
+        page = await _scrape_one(client, PolitenessGate(delay=0), "https://blocked.example/post")
+    assert page.error == "robots_disallowed"
+    assert requested == ["/robots.txt"]
