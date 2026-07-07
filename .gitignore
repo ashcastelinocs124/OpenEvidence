@@ -1,0 +1,14 @@
+# local-only: specs, plans, agent-instruction docs (never committed)
+docs/superpowers/
+docs/plans/
+CLAUDE.md
+AGENTS.md
+*-spec.md
+*-plan.md
+
+# python
+__pycache__/
+*.egg-info/
+dist/
+.venv/
+.pytest_cache/
