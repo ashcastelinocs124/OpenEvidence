@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
 import trafilatura
 
-from ._polite import PolitenessGate
+from ._polite import USER_AGENT, PolitenessGate
 
 
 @dataclass
@@ -51,3 +52,39 @@ async def _scrape_one(client: httpx.AsyncClient, gate: PolitenessGate, url: str)
                     title=title, error="extraction_failed")
     return Page(url=url, final_url=final_url, status=resp.status_code,
                 title=title, markdown=markdown)
+
+
+async def scrape_many(
+    urls: list[str],
+    *,
+    concurrency: int = 5,
+    delay: float = 1.0,
+    timeout: float = 15.0,
+    user_agent: str = USER_AGENT,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[Page]:
+    """Scrape URLs concurrently (capped) with per-host politeness.
+
+    Always returns len(urls) Pages in input order; per-URL failures are
+    Pages with .error set, never exceptions.
+    """
+    gate = PolitenessGate(delay=delay, user_agent=user_agent)
+    sem = asyncio.Semaphore(concurrency)
+
+    async with httpx.AsyncClient(
+        headers={"User-Agent": user_agent},
+        follow_redirects=True,
+        timeout=timeout,
+        transport=transport,
+    ) as client:
+
+        async def one(url: str) -> Page:
+            async with sem:
+                return await _scrape_one(client, gate, url)
+
+        return list(await asyncio.gather(*(one(u) for u in urls)))
+
+
+def scrape(url: str, **kwargs) -> Page:
+    """Sync convenience wrapper for one URL. In async code use scrape_many."""
+    return asyncio.run(scrape_many([url], **kwargs))[0]

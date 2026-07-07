@@ -184,3 +184,36 @@ async def test_scrape_one_robots_disallowed_never_fetches_page():
         page = await _scrape_one(client, PolitenessGate(delay=0), "https://blocked.example/post")
     assert page.error == "robots_disallowed"
     assert requested == ["/robots.txt"]
+
+
+from openevidence import scrape, scrape_many
+
+
+def mixed_site_handler(request):
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    if request.url.host == "good.example":
+        return httpx.Response(200, text=ARTICLE_HTML)
+    return httpx.Response(500, text="boom")
+
+
+async def test_scrape_many_isolates_errors_and_keeps_order():
+    urls = ["https://bad.example/x", "https://good.example/post"]
+    pages = await scrape_many(urls, delay=0,
+                              transport=httpx.MockTransport(mixed_site_handler))
+    assert [p.url for p in pages] == urls
+    assert pages[0].error == "http_500"
+    assert pages[1].ok
+    assert pages[1].title == "Why Rate Limits Matter"
+
+
+async def test_scrape_many_empty_list():
+    assert await scrape_many([], transport=httpx.MockTransport(mixed_site_handler)) == []
+
+
+def test_scrape_sync_wrapper():
+    # plain def: scrape() calls asyncio.run, which can't nest in an async test
+    page = scrape("https://good.example/post", delay=0,
+                  transport=httpx.MockTransport(mixed_site_handler))
+    assert page.ok
+    assert page.title == "Why Rate Limits Matter"
